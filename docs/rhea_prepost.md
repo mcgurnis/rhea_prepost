@@ -139,5 +139,7 @@ The global model for the slabs now needs to be merged with the thermal structure
 Finalize_combine_grd_files_Rhea2.py
 ```
 
+There are several parameters that can be set in the *.ini* file, including `grd_res_global`, `um_lm_blend_depth`, and `um_lm_blend_ width`.
+
 The grd files are placed in `GRD` (as *temperature_0125.grd*) and pfd files are found in `PDF` as *temperature_0125.pdf*.
 
