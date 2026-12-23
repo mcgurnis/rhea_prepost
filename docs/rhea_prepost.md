@@ -1,6 +1,6 @@
 # Pre and Post Processing of data for Rhea computations
 
-### M. Gurnis Aug. 20, 2026
+### M. Gurnis Sept. 17, 2026
 
 ---
 
@@ -28,7 +28,7 @@ cp ~/rhea_prepost/example/directories_files_for_rhea_structure.ini .
 
 There will be a number of entries that will need to be changed in `directories_files_for_rhea_structure.ini` that will be indicated progressively in this document.
 
-You will need local copies (or links) to the following files:
+You will need local copies (or links) to the following files or directories:
 
 
 - `Slab2_Age_Dir` Age grids orginally from Earthbyte and reprocessed
@@ -142,4 +142,10 @@ Finalize_combine_grd_files_Rhea2.py
 There are several parameters that can be set in the *.ini* file, including `grd_res_global`, `um_lm_blend_depth`, and `um_lm_blend_ width`.
 
 The grd files are placed in `GRD` (as *temperature_0125.grd*) and pfd files are found in `PDF` as *temperature_0125.pdf*.
+
+### VI. Importing temperature into Rhea
+
+Now that we have the complete thermal structure of the mantle, the next step is t import this into *Rhea*.
+
+
 
