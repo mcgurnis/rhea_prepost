@@ -16,39 +16,55 @@
 # Global_Structure_2_Rhea_Mesh.v2.py
 #
 # Sample the global temperature grids (GRD/temperature_DDDD.grd, made by
-# Finalize_combine_grd_files_Rhea2.py) onto the nodes of a Rhea2 mesh
-# and write one file per mesh depth, temperature_DDDD.dat, with columns
+# Finalize_combine_grd_files_Rhea2.py) onto the nodes of a Rhea mesh.
 #
-#     node_id  radius  phi  theta  T
+# Two kinds of mesh coordinate files are accepted (ini: rhea_mesh_coords):
 #
-# radius is non-dimensional (r/R_earth), theta is colatitude and phi is
-# longitude-180 deg, both in radians (same convention as the original
-# Global_structure_2_Rhea_mesh.py, without the slab code column).
+#   single        : one file written by Rhea (e.g. sinker.c with
+#                   write-volume-coordinates-file-path-txt), 3 columns
+#                       r  phi  theta
+#                   one row per continuous node, in Rhea's global node order
+#                   (RHEA_DOMAIN_COORDINATE_SPHERICAL_GEO).
+#   per_processor : the older shell_coordinates.NNNN.txt files, 4 columns
+#                       node_id  r  phi  theta
+#                   in a directory or a .tgz archive.
 #
-# The Rhea2 mesh comes as per-processor files shell_coordinates.NNNN.txt
-# (columns: node_id r phi theta; phi in [-pi,pi], theta = colatitude in [0,pi]) with all depths mixed together, either
-# in a directory or in a .tgz archive.  The script works in two passes:
+# In both, r is non-dimensional (r/R_earth), phi is in [-pi,pi] (longitude
+# = 180 deg + phi) and theta is colatitude in [0,pi], both in radians.
 #
-#   1. split : stream every coordinate file and sort its nodes by depth
-#              into binary scratch files, one per mesh depth
-#   2. sample: for each depth, sample temperature_DDDD.grd at its nodes
-#              with pygmt.grdtrack and write temperature_DDDD.dat
+# Output (in Rhea_Temperature/, made in the directory the script is run from):
+#
+#   temperature.txt       single format only: one temperature per line, in the
+#                         same order as the coordinate file, ready for Rhea's
+#                         [Temperature] data-file-path-txt
+#   temperature_DDDD.dat  per mesh depth (per_processor format, or --per-depth):
+#                         node  radius  phi  theta  T
+#                         where node is the node_id (per_processor) or the
+#                         0-based row in the coordinate file (single)
+#   PDF/                  maps of each depth with --plot
+#
+# The script works in two passes:
+#
+#   1. split : read the coordinates and sort the nodes by depth into binary
+#              scratch files, one per mesh depth
+#   2. sample: for each depth, sample temperature_DDDD.grd at its nodes with
+#              pygmt.grdtrack.  Mesh depths without a grid (e.g. from AMR or
+#              next to refinement boundaries) are interpolated linearly in
+#              depth between the grids above and below.
 #
 # Files and directories are read from directories_files_for_rhea_structure.ini
 # (the same file used by Plot_Reprocess_Slab2.0.py and the other scripts).
-# The output goes to Rhea_Temperature/, made in the directory the script is
-# run from (maps from --plot go to Rhea_Temperature/PDF/).
 #
 # Usage:
 #     Global_Structure_2_Rhea_Mesh.v2.py [--ini FILE] [--depths 0,7,14]
 #                                        [--reuse-split] [--keep-split]
-#                                        [--plot]
+#                                        [--per-depth] [--plot]
 #
 # Requires Python 3, numpy, pandas and pygmt.
 #
 #=====================================================================
 #
-# Last Update: Mike Gurnis, December 23, 2026
+# Last Update: Mike Gurnis, December 28, 2026
 #      with substantial contributions from Claude Code
 
 import argparse
@@ -73,13 +89,21 @@ R2D = 180.0 / np.pi
 T_MIN = 0.0                   # non-dimensional temperature bounds
 T_MAX = 1.0
 
-# Binary record used for the depth-sorted scratch files
+# Binary record used for the depth-sorted scratch files.
+# 'n' is the node_id (per_processor) or the row in the coordinate file (single).
 NODE_DTYPE = np.dtype([('n', '<i8'), ('r', '<f8'), ('theta', '<f8'), ('phi', '<f8')])
 
 SPLIT_DONE = 'split_complete.txt'
+ORDERED_T = 'temperature_ordered.bin'   # T in coordinate-file order (single format)
+SINGLE_OUTPUT = 'temperature.txt'
+
+# Rows read at a time from a single coordinate file
+CHUNK_ROWS = 5000000
 
 # Output directory, made in the directory the script is run from
 RHEA_TEMPERATURE_DIR = 'Rhea_Temperature'
+
+FORMATS = ('single', 'per_processor')
 
 #=====================================================================
 # Configuration
@@ -102,6 +126,8 @@ def read_config(ini_file):
         'Directories', 'rhea_mesh_split_dir',
         fallback=os.path.join(cfg['rhea_temperature_dir'], 'mesh_split'))
 
+    cfg['rhea_mesh_coords_format'] = config.get('Parameters', 'rhea_mesh_coords_format',
+                                                fallback='auto')
     cfg['depth_tolerance_km'] = config.getfloat('Parameters', 'depth_tolerance_km', fallback=0.5)
     cfg['grdtrack_interpolation'] = config.get('Parameters', 'grdtrack_interpolation', fallback='c')
 
@@ -109,7 +135,7 @@ def read_config(ini_file):
 
 #=====================================================================
 def read_rhea_depths(rhea_depths_file):
-    '''Return the mesh depths (km, floats) listed one per line in rhea_depths.'''
+    '''Return the depths (km, floats) of the temperature grids, listed one per line.'''
     depths = np.loadtxt(rhea_depths_file, ndmin=1)
     depths = np.sort(depths)
     return depths
@@ -120,10 +146,63 @@ def depth_id(depth):
     return int(depth)
 
 #=====================================================================
-# Pass 1: split the per-processor coordinate files by depth
+def coords_format(cfg):
+    '''Return 'single' or 'per_processor' for the coordinate input.'''
+    path = cfg['rhea_mesh_coords']
+    fmt = cfg['rhea_mesh_coords_format']
+    if fmt != 'auto':
+        if fmt not in FORMATS:
+            sys.exit("rhea_mesh_coords_format must be auto, single or per_processor, not %s" % fmt)
+        return fmt
+
+    if not os.path.exists(path):
+        sys.exit("Cannot find rhea_mesh_coords: %s" % path)
+    if os.path.isdir(path) or tarfile.is_tarfile(path):
+        return 'per_processor'
+    with open(path) as f:
+        for line in f:
+            if line.strip():
+                ncol = len(line.split())
+                break
+        else:
+            sys.exit("Coordinate file is empty: %s" % path)
+    if ncol == 3:
+        return 'single'
+    if ncol == 4:
+        return 'per_processor'
+    sys.exit("Coordinate file %s has %d columns; expected 3 (r phi theta) "
+             "or 4 (node_id r phi theta)" % (path, ncol))
+
+#=====================================================================
+# Pass 1: split the coordinates by depth
+#=====================================================================
+def iter_coordinate_chunks(cfg, fmt):
+    '''Yield (label, DataFrame with columns n, r, phi, theta) for the mesh coordinates.'''
+    path = cfg['rhea_mesh_coords']
+
+    if fmt == 'single':
+        # One Rhea file, no node ids: the row number is the global node index
+        dtype = {'r': np.float64, 'phi': np.float64, 'theta': np.float64}
+        row0 = 0
+        reader = pd.read_csv(path, sep=r'\s+', header=None, names=['r', 'phi', 'theta'],
+                             dtype=dtype, chunksize=CHUNK_ROWS)
+        for chunk in reader:
+            chunk.insert(0, 'n', np.arange(row0, row0 + len(chunk), dtype=np.int64))
+            label = "%s rows %d-%d" % (os.path.basename(path), row0, row0 + len(chunk) - 1)
+            row0 += len(chunk)
+            yield label, chunk
+        return
+
+    for name, fh in iter_coordinate_files(path):
+        df = pd.read_csv(fh, sep=r'\s+', header=None, names=['n', 'r', 'phi', 'theta'],
+                         dtype={'n': np.int64, 'r': np.float64,
+                                'theta': np.float64, 'phi': np.float64})
+        yield name, df
+
 #=====================================================================
 def iter_coordinate_files(mesh_coords):
-    '''Yield (name, file object) for each shell_coordinates file, from a directory or a tar archive.'''
+    '''Yield (name, file object) for each shell_coordinates file, from a directory,
+    a tar archive or a single file.'''
     if os.path.isdir(mesh_coords):
         files = sorted(glob.glob(os.path.join(mesh_coords, 'shell_coordinates.*.txt')))
         if not files:
@@ -143,15 +222,16 @@ def iter_coordinate_files(mesh_coords):
                 fh = io.BytesIO(tar.extractfile(member).read())
                 yield name, fh
     else:
-        sys.exit("rhea_mesh_coords is neither a directory nor a tar archive: %s" % mesh_coords)
+        with open(mesh_coords, 'rb') as fh:
+            yield os.path.basename(mesh_coords), fh
 
 #=====================================================================
-def split_mesh_by_depth(cfg, log):
-    '''Read every coordinate file once and append its nodes to one scratch file per mesh depth.
+def split_mesh_by_depth(cfg, fmt, log):
+    '''Read the coordinates once and append the nodes to one scratch file per mesh depth.
 
     The mesh depths are taken from the node radii themselves (rounded to 1 m), since the
-    mesh can have nodes at depths that are not in rhea_depths (e.g. next to refinement
-    boundaries).  Returns a dict {depth_km: node count}.'''
+    mesh can have nodes at depths that are not in rhea_depths (AMR, or next to refinement
+    boundaries).  Returns (dict {depth_km: node count}, total number of nodes).'''
     split_dir = cfg['rhea_mesh_split_dir']
     if os.path.isdir(split_dir):
         shutil.rmtree(split_dir)
@@ -159,13 +239,10 @@ def split_mesh_by_depth(cfg, log):
 
     handles = {}
     counts = {}
-    nfiles = 0
+    nchunks = 0
+    n_total = 0
     try:
-        for name, fh in iter_coordinate_files(cfg['rhea_mesh_coords']):
-            df = pd.read_csv(fh, sep=r'\s+', header=None, names=['n', 'r', 'phi', 'theta'],
-                             dtype={'n': np.int64, 'r': np.float64,
-                                    'theta': np.float64, 'phi': np.float64})
-
+        for label, df in iter_coordinate_chunks(cfg, fmt):
             node_depth = np.round((1.0 - df['r'].to_numpy()) * EARTH_RADIUS, 3)
 
             rec = np.empty(len(df), dtype=NODE_DTYPE)
@@ -187,34 +264,47 @@ def split_mesh_by_depth(cfg, log):
                 rec[s:e].tofile(handles[d])
                 counts[d] += int(e - s)
 
-            nfiles += 1
-            print("  split %-28s %9d nodes, %3d depths" % (name, len(df), len(present)))
+            nchunks += 1
+            n_total += len(df)
+            print("  split %-40s %9d nodes, %3d depths" % (label, len(df), len(present)))
     finally:
         for h in handles.values():
             h.close()
 
+    if n_total == 0:
+        sys.exit("No mesh nodes found in %s" % cfg['rhea_mesh_coords'])
+
     with open(os.path.join(split_dir, SPLIT_DONE), 'w') as f:
+        f.write("# format %s nodes %d\n" % (fmt, n_total))
         for d in sorted(counts):
             f.write("%.3f %d\n" % (d, counts[d]))
 
-    msg = ("Split %d coordinate files, %d nodes, into %d mesh depths"
-           % (nfiles, sum(counts.values()), len(counts)))
+    msg = ("Split %d coordinate chunks/files (%s format), %d nodes, into %d mesh depths"
+           % (nchunks, fmt, n_total, len(counts)))
     print(msg)
     log.write(msg + "\n")
-    return counts
+    return counts, n_total
 
 #=====================================================================
 def split_node_file(split_dir, depth):
     return os.path.join(split_dir, 'nodes_%09.3f.bin' % depth)
 
 #=====================================================================
-def read_split_counts(split_dir):
+def read_split_counts(split_dir, fmt):
+    '''Return (counts, total nodes) of an earlier split, checking it used the same format.'''
     counts = {}
+    split_fmt = None
     with open(os.path.join(split_dir, SPLIT_DONE)) as f:
         for line in f:
+            if line.startswith('#'):
+                split_fmt = line.split()[2]
+                continue
             d, c = line.split()
             counts[float(d)] = int(c)
-    return counts
+    if split_fmt is not None and split_fmt != fmt:
+        sys.exit("The split in %s was made from %s coordinates, but the ini now gives %s; "
+                 "run without --reuse-split" % (split_dir, split_fmt, fmt))
+    return counts, sum(counts.values())
 
 #=====================================================================
 # Pass 2: sample the temperature grids at the nodes of each depth
@@ -259,10 +349,11 @@ def sample_grid(cfg, grid_depth, lon, lat):
     return temp
 
 #=====================================================================
-def sample_depth(cfg, depth, grid_depths, log, plot):
-    '''Sample the temperature grids at the nodes of one mesh depth and write temperature_DDDD.dat.'''
+def sample_depth(cfg, depth, grid_depths, log, ordered_t, per_depth, plot):
+    '''Sample the temperature grids at the nodes of one mesh depth.
+
+    The result goes into ordered_t (single format) and/or temperature_DDDD.dat.'''
     did = depth_id(depth)
-    out_file = os.path.join(cfg['rhea_temperature_dir'], 'temperature_%04d.dat' % did)
     nodes = np.fromfile(split_node_file(cfg['rhea_mesh_split_dir'], depth), dtype=NODE_DTYPE)
 
     lon = np.mod(180.0 + nodes['phi'] * R2D, 360.0)
@@ -277,9 +368,14 @@ def sample_depth(cfg, depth, grid_depths, log, plot):
     n_clip = int(((temp < T_MIN) | (temp > T_MAX)).sum())
     temp = np.clip(temp, T_MIN, T_MAX)
 
-    out = pd.DataFrame({'n': nodes['n'], 'r': nodes['r'],
-                        'phi': nodes['phi'], 'theta': nodes['theta'], 'T': temp})
-    out.to_csv(out_file, sep=' ', header=False, index=False, float_format='%.6f')
+    if ordered_t is not None:
+        ordered_t[nodes['n']] = temp
+
+    if per_depth:
+        out_file = os.path.join(cfg['rhea_temperature_dir'], 'temperature_%04d.dat' % did)
+        out = pd.DataFrame({'n': nodes['n'], 'r': nodes['r'],
+                            'phi': nodes['phi'], 'theta': nodes['theta'], 'T': temp})
+        out.to_csv(out_file, sep=' ', header=False, index=False, float_format='%.6f')
 
     if len(sources) == 1:
         how = "grid %04d" % depth_id(sources[0][0])
@@ -293,6 +389,39 @@ def sample_depth(cfg, depth, grid_depths, log, plot):
 
     if plot:
         plot_depth(cfg, did, lon, lat, temp)
+
+#=====================================================================
+def open_ordered_temperature(cfg, n_total):
+    '''Open (creating it filled with NaN if needed) the on-disk array of T in mesh order.
+
+    It lives in the split directory, so runs over subsets of depths (--depths with
+    --reuse-split) add up until every node has a temperature.'''
+    path = os.path.join(cfg['rhea_mesh_split_dir'], ORDERED_T)
+    if os.path.isfile(path) and os.path.getsize(path) == 8 * n_total:
+        return np.memmap(path, dtype='<f8', mode='r+', shape=(n_total,))
+    t = np.memmap(path, dtype='<f8', mode='w+', shape=(n_total,))
+    t[:] = np.nan
+    return t
+
+#=====================================================================
+def write_ordered_temperature(cfg, ordered_t, log):
+    '''Write temperature.txt, one value per line in coordinate-file order, once complete.'''
+    n_missing = int(np.isnan(ordered_t).sum())
+    if n_missing:
+        msg = ("%s not written: %d of %d nodes have no temperature yet "
+               "(sample the remaining depths with --reuse-split)"
+               % (SINGLE_OUTPUT, n_missing, len(ordered_t)))
+        print(msg)
+        log.write(msg + "\n")
+        return
+
+    out_file = os.path.join(cfg['rhea_temperature_dir'], SINGLE_OUTPUT)
+    with open(out_file, 'w') as f:
+        for s in range(0, len(ordered_t), CHUNK_ROWS):
+            np.savetxt(f, ordered_t[s:s + CHUNK_ROWS], fmt='%.8e')
+    msg = "Wrote %s: %d temperatures in coordinate-file order" % (out_file, len(ordered_t))
+    print(msg)
+    log.write(msg + "\n")
 
 #=====================================================================
 def plot_depth(cfg, did, lon, lat, temp, max_points=200000):
@@ -319,20 +448,22 @@ def plot_depth(cfg, did, lon, lat, temp, max_points=200000):
 #=====================================================================
 def parse_args():
     p = argparse.ArgumentParser(
-        description='Sample global temperature grids onto a Rhea2 mesh, one file per depth.')
+        description='Sample global temperature grids onto the nodes of a Rhea mesh.')
     p.add_argument('--ini', default='directories_files_for_rhea_structure.ini',
                    help='ini file with Directories/Parameters (default: %(default)s in the current directory)')
     p.add_argument('--depths', default=None,
                    help='comma-separated integer depth labels to sample (e.g. 0,7,125); default all')
     p.add_argument('--reuse-split', action='store_true',
-                   help='reuse the depth-sorted mesh from an earlier run instead of re-reading the coordinate files')
+                   help='reuse the depth-sorted mesh from an earlier run instead of re-reading the coordinates')
     p.add_argument('--keep-split', action='store_true',
-                   help='keep the depth-sorted mesh scratch files (about 32 bytes per node) after the run; '
+                   help='keep the depth-sorted mesh scratch files (about 40 bytes per node) after the run; '
                         'always kept when --depths is given')
+    p.add_argument('--per-depth', action='store_true',
+                   help='also write temperature_DDDD.dat per mesh depth (always written for '
+                        'per_processor coordinates)')
     p.add_argument('--plot', action='store_true',
-                   help='write a map of the sampled temperatures for each depth to PDF/')
+                   help='write a map of the sampled temperatures for each depth to Rhea_Temperature/PDF/')
     return p.parse_args()
-
 
 #=====================================================================
 # Main
@@ -340,6 +471,8 @@ def parse_args():
 def main():
     args = parse_args()
     cfg = read_config(args.ini)
+    fmt = coords_format(cfg)
+    per_depth = args.per_depth or fmt == 'per_processor'
     os.makedirs(cfg['rhea_temperature_dir'], exist_ok=True)
 
     current_date = datetime.date.today().strftime("%Y-%m-%d")
@@ -351,6 +484,7 @@ def main():
                 'rhea_temperature_dir', 'rhea_mesh_split_dir'):
         log.write("%s=%s\n" % (key, cfg[key]))
     log.write("\n   = Parameters =\n\n")
+    log.write("rhea_mesh_coords_format=%s (%s)\n" % (cfg['rhea_mesh_coords_format'], fmt))
     log.write("depth_tolerance_km=%g\n" % cfg['depth_tolerance_km'])
     log.write("grdtrack_interpolation=%s\n" % cfg['grdtrack_interpolation'])
     log.write("pygmt=%s\n\n" % pygmt.__version__)
@@ -365,16 +499,18 @@ def main():
             sys.exit("--reuse-split given but no completed split found in %s" % cfg['rhea_mesh_split_dir'])
         print("Reusing depth-sorted mesh in %s" % cfg['rhea_mesh_split_dir'])
         log.write("Reused depth-sorted mesh\n")
-        counts = read_split_counts(cfg['rhea_mesh_split_dir'])
+        counts, n_total = read_split_counts(cfg['rhea_mesh_split_dir'], fmt)
     else:
-        print("Splitting mesh %s by depth ..." % cfg['rhea_mesh_coords'])
-        counts = split_mesh_by_depth(cfg, log)
+        print("Splitting mesh %s (%s format) by depth ..." % (cfg['rhea_mesh_coords'], fmt))
+        counts, n_total = split_mesh_by_depth(cfg, fmt, log)
     mesh_depths = sorted(counts)
 
-    # Output files are named by the integer depth: it must be unique
-    labels = [depth_id(d) for d in mesh_depths]
-    if len(set(labels)) != len(labels):
-        sys.exit("Two mesh depths share an integer depth label; file names would collide")
+    # Per-depth files are named by the integer depth: it must be unique
+    if per_depth:
+        labels = [depth_id(d) for d in mesh_depths]
+        if len(set(labels)) != len(labels):
+            sys.exit("Two mesh depths share an integer depth label; temperature_DDDD.dat "
+                     "file names would collide")
 
     # Pass 2
     if args.depths:
@@ -386,9 +522,16 @@ def main():
     else:
         todo = mesh_depths
 
+    ordered_t = open_ordered_temperature(cfg, n_total) if fmt == 'single' else None
+
     log.write("\n   = Results =\n\n")
     for d in todo:
-        sample_depth(cfg, d, grid_depths, log, args.plot)
+        sample_depth(cfg, d, grid_depths, log, ordered_t, per_depth, args.plot)
+
+    if ordered_t is not None:
+        ordered_t.flush()
+        write_ordered_temperature(cfg, ordered_t, log)
+        del ordered_t
 
     log.close()
 
